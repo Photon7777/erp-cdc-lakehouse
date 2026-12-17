@@ -14,7 +14,11 @@ from pyspark.sql import functions as F
 
 dbutils.widgets.text("drop", "10")
 dbutils.widgets.text("fail_on_error", "false")
+dbutils.widgets.text("final_drop", "10")
+dbutils.widgets.text("job_run_id", "")  # set by the Job, so every check of one run shares one run_id
 DROP = int(dbutils.widgets.get("drop"))
+if DROP != int(dbutils.widgets.get("final_drop")):  # the answer key is the state after the last drop
+    dbutils.notebook.exit(f"drop {DROP}: answer key applies after the final drop only")
 TRUTH = "/Volumes/erp/landing/truth"
 
 
@@ -47,7 +51,7 @@ def as_text(df):
     return df.select([F.coalesce(F.col(c).cast("string"), F.lit("")).alias(c) for c in df.columns])
 
 
-RUN_ID, NOW = str(uuid.uuid4()), datetime.now(timezone.utc)
+RUN_ID, NOW = dbutils.widgets.get("job_run_id") or str(uuid.uuid4()), datetime.now(timezone.utc)
 results = []
 for name, sql in SILVER.items():
     truth = as_text(spark.read.option("header", "true").csv(f"{TRUTH}/{name}.csv"))

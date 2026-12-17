@@ -1,0 +1,14 @@
+# Databricks Asset Bundle: the ERP change-data pipeline as code.
+#   databricks bundle deploy
+#   databricks bundle run erp_pipeline --params drop=3
+# The workspace comes from the CLI login (databricks auth login) or DATABRICKS_HOST / DATABRICKS_TOKEN in CI.
+bundle:
+  name: erp_cdc
+
+include:
+  - databricks/resources/*.yml
+
+targets:
+  dev:
+    mode: development
+    default: true

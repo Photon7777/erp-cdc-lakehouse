@@ -5,38 +5,141 @@
 > on Databricks Free Edition.
 
 A fictional company sells sequencing instruments (H-series and M-series), consumables, and service contracts to clinical,
-research, and applied customers. Its ERP sends a full load and then daily change files (inserts, updates, deletes),
-modeled on SAP tables (KNA1, MARA, EQUI, VBAK, VBAP, TCURR) plus instrument run telemetry in JSON.
+research, and applied customers. Its ERP sends a full load and then ten daily change files (inserts, updates, deletes),
+modeled on SAP tables (KNA1, MARA, EQUI, VBAK, VBAP, TCURR) plus instrument run telemetry in JSON. Eleven realistic
+problems are injected on purpose, and the generator also writes the answer key: what every Silver table, and Gold
+revenue, must contain at the end.
 
-The pipeline lands each drop with Auto Loader into Bronze, applies the changes to Silver with MERGE and SCD Type 2,
-builds Gold reporting tables, and reconciles every step against the source's control totals and a known answer key.
+The pipeline lands each drop with Auto Loader into Bronze, applies the changes to Silver with MERGE (and SCD Type 2 with
+AUTO CDC for customers), builds Gold reporting tables, and checks every layer: Bronze against the source's control
+totals, Silver and Gold against the answer key. One Databricks Job, defined in an Asset Bundle, runs it drop by drop.
 
-## Status
+## Architecture
 
-| Step | State |
-|---|---|
-| B1. Synthetic data generator with 11 injected problems and an answer key | done |
-| B2. Bronze with Auto Loader, manifest checks per drop | done |
-| B3. Silver: MERGE CDC apply with tombstones, SCD Type 2 with AUTO CDC; matches the answer key | done |
-| B4. Gold: USD order lines, revenue and pull-through by segment (as of order vs current), installed base, run output | done |
-| B5. Controls, Job, CI | not started |
+```
+generator/make_drops.py  ->  drops/drop_00 .. drop_10   (CSV + JSON lines, manifest_<object>.json per drop)
+                             truth/                      (answer key)
+   │  scripts/land_drop.sh N
+   ▼
+erp.landing.files / manifests     volumes: one folder per object, one folder per drop
+   │  01_bronze: Auto Loader (availableNow), all strings, + _source_file, _drop, _ingested_at
+   ▼
+erp.bronze.<object>               7 append-only tables; each drop checked against its manifest
+   │                    │
+   │  02_silver         │  customers_scd2 (Lakeflow Declarative Pipeline)
+   │  typed, cleaned,   │  AUTO CDC ... SEQUENCE BY _seq STORED AS SCD TYPE 2
+   │  _seq-guarded      │  expectation: customer_no IS NOT NULL
+   │  MERGE + tombstones│
+   ▼                    ▼
+erp.silver.<object> (views over <object>_state)     erp.silver.customers_history
+   │  04_gold
+   ▼
+erp.gold.order_lines_usd, revenue_by_segment_qtr, consumables_pull_through_qtr,
+         installed_base_by_model, run_output_daily
+   │  03_silver_vs_truth (final drop), 05_controls
+   ▼
+erp.ops.recon_results, dq_results, freshness  ->  any FAIL fails the Job
+```
 
-## Generate the data
+**Job `erp_pipeline`** (`databricks.yml`, `databricks/resources/erp_pipeline.yml`), parameter `drop`:
+`bronze` → `customers_scd2` (pipeline) and `silver` in parallel → `silver_vs_truth` and `gold` → `controls` (gate).
+Failure email to the workspace user.
+
+## Run it
+
+Prerequisites: a Databricks workspace (Free Edition works), the Databricks CLI signed in, Python 3.
 
 ```bash
-python3 generator/make_drops.py          # seed 42 -> drops/ and truth/ (about 16 MB, gitignored)
-uv run --no-project --with pytest python -m pytest tests
+python3 generator/make_drops.py     # seed 42 -> drops/ and truth/ (16 MB, gitignored, identical every time)
+scripts/reset.sh                    # empty erp.* and the volumes, upload the answer key, deploy the bundle
+scripts/replay.sh                   # land drop 00..10 one at a time, running the Job after each
+pytest -q tests                     # generator determinism and answer-key checks
 ```
+
+`databricks/sql/setup_catalog.sql` creates the catalog, schemas and volumes (`reset.sh` runs it).
 
 | Object | Modeled on | Rows at the end |
 |---|---|---|
-| customers | KNA1 | 320 |
+| customers | KNA1 | 320 (343 versions) |
 | materials | MARA / MAKT | 40 |
 | equipment (installed base) | EQUI | 500 |
 | sales_order_header | VBAK | 5,010 |
 | sales_order_items | VBAP | 19,431 |
 | fx_rates | TCURR (simplified) | 68 |
-| instrument_runs (JSON) | instrument telemetry | 30,000 |
+| instrument_runs (JSON, nested lanes) | instrument telemetry | 30,000 runs, 60,594 lanes |
 
-The eleven injected problems and how the pipeline must handle each are in
-[`generator/EXPECTED.md`](generator/EXPECTED.md). The decision log is [`NOTES.md`](NOTES.md).
+## The eleven injected problems
+
+Details, keys and expected outcomes: [`generator/EXPECTED.md`](generator/EXPECTED.md).
+
+| # | Problem | How the pipeline handles it | Seen in the controls |
+|---|---|---|---|
+| 1 | `customer_no` loses leading zeros in one file | Silver: `lpad(customer_no, 10, '0')` | no orphan orders after drop 02 |
+| 2 | `YYYYMMDD` dates, `00000000` = empty | Silver: `to_date(nullif(x, '00000000'), 'yyyyMMdd')` | `installed_without_date` = 0 |
+| 3 | Trailing minus on credit memos (`125.00-`) | Silver: move the sign, cast to `DECIMAL(18,2)` | credit memos negative in Gold |
+| 4 | Older update delivered after a newer one | MERGE updates only when `s._seq > t._seq` | a "last file wins" load gets exactly these 5 items wrong; Silver gets 0 |
+| 5 | Same file delivered twice | Bronze keeps both; Silver dedupes to one change per key | drop 03: Bronze `row_count` WARN, `distinct_changes` PASS |
+| 6 | Hard deletes and rejected items | `D` becomes a tombstone (hidden by the Silver view); rejected items stay in Silver, out of revenue | 100 tombstones; Gold revenue matches the answer key |
+| 7 | New `plant` column from drop 06 | Auto Loader adds it (restart once if needed); MERGE reads it if present | `plant` set on every row changed from drop 06 |
+| 8 | Two customers move RESEARCH → CLINICAL | AUTO CDC SCD Type 2; Gold reports segment as of the order date and today | pull-through differs between the two bases |
+| 9 | Orders arrive before their customer | Orders kept; segment filled once the customer arrives | `order_without_customer` WARN in drops 05 and 06, clear from 07 |
+| 10 | Drop 08 has no equipment file | Its changes arrive in drop 09's file | `freshness` WARN for drop 08 equipment |
+| 11 | EUR and GBP orders | Gold: rate valid on the order date (`lead(valid_from)` ranges) | `missing_usd_rate` = 0 |
+
+## Control results
+
+Full replay from a clean state (`scripts/reset.sh`, then `scripts/replay.sh`): 11 Job runs, 11 succeeded, about 3 minutes
+each. Every check writes PASS, WARN, or FAIL to `erp.ops`; only a FAIL stops the Job.
+
+| Drop | PASS | WARN | FAIL | The WARNs |
+|---|---|---|---|---|
+| 00, 01, 02, 04, 07, 09 | 39 each | 0 | 0 | |
+| 03 | 37 | 2 | 0 | resent file: Bronze order items 476 rows vs 238 in the manifest, total doubled; `distinct_changes` PASS |
+| 05 | 36 | 3 | 0 | 2 orders whose customer has not arrived; 9 order lines without a segment yet |
+| 06 | 36 | 3 | 0 | same customer: 4 orders, 20 lines; clears in drop 07 when the customer arrives |
+| 08 | 36 | 1 | 0 | equipment file not delivered (its changes come in drop 09) |
+| 10 | 66 | 0 | 0 | plus the answer key: Silver 24 of 24, Gold revenue 9 of 9 |
+
+- **Silver vs the answer key** (after drop 10): all 8 tables, zero differences: 320 customers, 343 customer versions,
+  40 materials, 500 instruments, 5,010 orders, 19,431 order items, 68 FX rates, 60,594 run lanes.
+- **Gold revenue vs the answer key:** 27 quarter-segment rows, zero differences. The key is computed by the generator
+  in Python with exact decimals from the source state at each order; Gold computes it in SQL over Silver.
+- **Replay safety:** rerunning drops 03, 05 and 10 after the last drop changed 0 rows (`NOTES.md`, B3).
+- **Do the checks bite?** A "last file wins" load gets exactly the 5 out-of-order items wrong.
+
+## Free Edition limits
+
+| Limit | What it changed |
+|---|---|
+| Serverless compute only | Auto Loader runs with `availableNow`; every task is serverless |
+| One Lakeflow Declarative Pipeline | Customers (SCD Type 2) use AUTO CDC; the other objects use hand-written MERGE. Useful anyway: it shows both approaches |
+| Daily compute quota | Data kept small (16 MB); the Job has no schedule; a full replay is 11 runs of about 4 minutes |
+| No account-level groups to grant to | `databricks/sql/governance.sql` holds the intended grants (analysts read Gold only, engineers everything). Running them fails with `PRINCIPAL_DOES_NOT_EXIST` until the groups exist. The name mask function works (returns `***` outside `erp_engineers`) |
+| No token in CI yet | GitHub Actions runs the tests; bundle validate and deploy run once `DATABRICKS_HOST` and `DATABRICKS_TOKEN` secrets are added |
+
+## What I'd do differently at scale
+
+- **One pipeline for all CDC.** AUTO CDC handles out-of-order changes, deletes and replay safety natively; I would use
+  it for every object and keep hand-written MERGE for unusual apply rules. My MERGE needed tombstones to be replay-safe
+  (a bug the rerun test found), which AUTO CDC gives for free.
+- **Tombstone retention.** Tombstones are kept forever here; at scale they would be purged after a window longer than
+  any possible late delivery.
+- **Decommission dates.** The source has no decommission date, so decommissioned instruments are left out of every
+  period; I would date them from the status change.
+- **Real triggers and schedules.** File-arrival triggers on the landing volume instead of a replay script, and
+  quarantine for files that fail their manifest instead of WARN-and-absorb.
+- **Partitioning and clustering.** Not needed at 16 MB; liquid clustering on order date and customer for the facts.
+- **Freshness SLAs.** Expected arrival times per object, not only "was the file there".
+
+## Repository
+
+| Path | What |
+|---|---|
+| `generator/` | `make_drops.py` (stdlib only) and `EXPECTED.md` |
+| `databricks/notebooks/` | `01_bronze`, `02_silver`, `03_silver_vs_truth`, `04_gold`, `05_controls` |
+| `databricks/pipelines/customers_scd2.sql` | the AUTO CDC pipeline |
+| `databricks/sql/` | `setup_catalog.sql`, `governance.sql` |
+| `databricks.yml`, `databricks/resources/` | the Asset Bundle: Job and pipeline |
+| `scripts/` | `land_drop.sh`, `land_truth.sh`, `reset.sh`, `replay.sh` |
+| `tests/` | determinism and answer-key tests |
+| `NOTES.md` | decision log: what was decided, what broke, and why |

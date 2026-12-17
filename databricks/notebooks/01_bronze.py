@@ -6,7 +6,7 @@
 # MAGIC `_rescued_data`. Then every object of drop `drop` is checked against `manifest_<object>.json` into
 # MAGIC `erp.ops.recon_results`.
 # MAGIC
-# MAGIC Bronze never blocks or fixes anything. A file delivered twice is kept twice, and the `row_count` check FAILs;
+# MAGIC Bronze never blocks or fixes anything. A file delivered twice is kept twice, and the `row_count` check WARNs;
 # MAGIC `distinct_changes` (one per `_seq`) still PASSes, which shows nothing was lost or invented. Silver absorbs the
 # MAGIC duplicate by applying each `(key, _seq)` once.
 
@@ -22,6 +22,7 @@ from pyspark.sql import functions as F
 
 dbutils.widgets.text("drop", "0")
 dbutils.widgets.text("fail_on_error", "false")
+dbutils.widgets.text("job_run_id", "")  # set by the Job, so every check of one run shares one run_id
 DROP = int(dbutils.widgets.get("drop"))
 
 FILES = "/Volumes/erp/landing/files"
@@ -72,30 +73,29 @@ spark.sql("""
         run_id STRING, checked_at TIMESTAMP, drop_no INT, layer STRING, object STRING, check_name STRING,
         source_value STRING, target_value STRING, status STRING)
 """)
-RUN_ID, NOW = str(uuid.uuid4()), datetime.now(timezone.utc)
+RUN_ID, NOW = dbutils.widgets.get("job_run_id") or str(uuid.uuid4()), datetime.now(timezone.utc)
 results = []
 
 
-def check(obj, name, source, target):
-    results.append((RUN_ID, NOW, DROP, "bronze", obj, name, str(source), str(target), "PASS" if source == target else "FAIL"))
+def check(obj, name, source, target, warn=False):
+    status = "PASS" if source == target else "WARN" if warn else "FAIL"
+    results.append((RUN_ID, NOW, DROP, "bronze", obj, name, str(source), str(target), status))
 
 
 AMOUNT = "try_cast(regexp_replace(net_value, '^(.*)-$', '-$1') AS DECIMAL(18,2))"  # 125.00- -> -125.00
 for obj in OBJECTS:
     path = f"{MANIFESTS}/drop_{DROP:02d}/manifest_{obj}.json"
-    delivered = os.path.exists(path)
-    check(obj, "file_delivered", True, delivered)
-    if not delivered:
+    if not os.path.exists(path):  # a missing file is flagged by the freshness check (05_controls)
         continue
     m = json.load(open(path))
     rows = f"erp.bronze.{obj} WHERE _drop = {DROP}"
     r = spark.sql(f"SELECT count(*) AS n, count(DISTINCT _seq) AS changes FROM {rows}").first()
-    check(obj, "row_count", m["row_count"], r.n)
+    check(obj, "row_count", m["row_count"], r.n, warn=True)  # duplicates WARN; distinct_changes decides
     check(obj, "distinct_changes", m["row_count"], r.changes)
     if "net_value_sum" in m:
         raw = spark.sql(f"SELECT coalesce(sum({AMOUNT}), 0) FROM {rows}").first()[0]
         once = spark.sql(f"SELECT coalesce(sum({AMOUNT}), 0) FROM (SELECT DISTINCT _seq, net_value FROM {rows})").first()[0]
-        check(obj, "net_value_sum", Decimal(m["net_value_sum"]), raw)
+        check(obj, "net_value_sum", Decimal(m["net_value_sum"]), raw, warn=True)
         check(obj, "net_value_sum_distinct_changes", Decimal(m["net_value_sum"]), once)
 
 df = spark.createDataFrame(results, "run_id string, checked_at timestamp, drop_no int, layer string, object string, "

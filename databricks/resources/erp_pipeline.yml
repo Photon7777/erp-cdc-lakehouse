@@ -1,0 +1,70 @@
+resources:
+  pipelines:
+    erp_customers_scd2:
+      name: erp_customers_scd2
+      catalog: erp
+      schema: silver
+      serverless: true
+      continuous: false
+      libraries:
+        - notebook:
+            path: ../pipelines/customers_scd2.sql
+
+  jobs:
+    erp_pipeline:
+      name: erp_pipeline
+      max_concurrent_runs: 1
+      email_notifications:
+        on_failure:
+          - ${workspace.current_user.userName}
+      parameters:  # passed to every notebook as a widget
+        - name: drop
+          default: "0"
+        - name: final_drop
+          default: "10"
+      tasks:
+        - task_key: bronze
+          notebook_task:
+            notebook_path: ../notebooks/01_bronze.py
+            base_parameters:
+              job_run_id: "{{job.run_id}}"
+
+        - task_key: customers_scd2
+          depends_on:
+            - task_key: bronze
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.erp_customers_scd2.id}
+
+        - task_key: silver
+          depends_on:
+            - task_key: bronze
+          notebook_task:
+            notebook_path: ../notebooks/02_silver.py
+
+        - task_key: silver_vs_truth
+          depends_on:
+            - task_key: customers_scd2
+            - task_key: silver
+          notebook_task:
+            notebook_path: ../notebooks/03_silver_vs_truth.py
+            base_parameters:
+              job_run_id: "{{job.run_id}}"
+
+        - task_key: gold
+          depends_on:
+            - task_key: customers_scd2
+            - task_key: silver
+          notebook_task:
+            notebook_path: ../notebooks/04_gold.py
+            base_parameters:
+              job_run_id: "{{job.run_id}}"
+
+        - task_key: controls
+          depends_on:
+            - task_key: silver_vs_truth
+            - task_key: gold
+          notebook_task:
+            notebook_path: ../notebooks/05_controls.py
+            base_parameters:
+              job_run_id: "{{job.run_id}}"
+              fail_on_error: "true"

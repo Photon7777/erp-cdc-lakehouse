@@ -20,6 +20,8 @@ from pyspark.sql import functions as F
 
 dbutils.widgets.text("drop", "10")
 dbutils.widgets.text("fail_on_error", "false")
+dbutils.widgets.text("final_drop", "10")
+dbutils.widgets.text("job_run_id", "")  # set by the Job, so every check of one run shares one run_id
 DROP = int(dbutils.widgets.get("drop"))
 TRUTH = "/Volumes/erp/landing/truth"
 
@@ -137,12 +139,13 @@ GROUP BY ALL
 
 # COMMAND ----------
 
-RUN_ID, NOW = str(uuid.uuid4()), datetime.now(timezone.utc)
+RUN_ID, NOW = dbutils.widgets.get("job_run_id") or str(uuid.uuid4()), datetime.now(timezone.utc)
 results = []
 
 
-def check(obj, name, want, got):
-    results.append((RUN_ID, NOW, DROP, "gold", obj, name, str(want), str(got), "PASS" if want == got else "FAIL"))
+def check(obj, name, want, got, warn=False):
+    status = "PASS" if want == got else "WARN" if warn else "FAIL"
+    results.append((RUN_ID, NOW, DROP, "gold", obj, name, str(want), str(got), status))
 
 
 def one(sql):
@@ -152,8 +155,9 @@ def one(sql):
 check("order_lines_usd", "rows_equal_silver_items", one("SELECT count(*) FROM erp.silver.sales_order_items"),
       one("SELECT count(*) FROM erp.gold.order_lines_usd"))
 check("order_lines_usd", "missing_usd_rate", 0, one("SELECT count_if(usd_rate IS NULL) FROM erp.gold.order_lines_usd"))
+# WARN, not FAIL: orders for a customer the source has not delivered yet (problem 9) have no segment until it arrives
 check("order_lines_usd", "missing_segment_as_of_order", 0,
-      one("SELECT count_if(segment_as_of_order IS NULL) FROM erp.gold.order_lines_usd"))
+      one("SELECT count_if(segment_as_of_order IS NULL) FROM erp.gold.order_lines_usd"), warn=True)
 # both bases split the same revenue; cells are rounded to cents first, so totals may differ by a cent per segment
 check("consumables_pull_through_qtr", "quarters_where_bases_differ_beyond_rounding", 0, one("""
     SELECT count(*) FROM (SELECT quarter FROM erp.gold.consumables_pull_through_qtr GROUP BY quarter
@@ -161,16 +165,18 @@ check("consumables_pull_through_qtr", "quarters_where_bases_differ_beyond_roundi
              - sum(CASE WHEN basis = 'current' THEN consumables_revenue_usd END)) > 0.02)"""))
 check("consumables_pull_through_qtr", "consumables_revenue_kept", one("""
     SELECT round(sum(net_value_usd), 0) FROM erp.gold.order_lines_usd WHERE product_type = 'CONSUMABLE' AND NOT rejected"""),
-      one("SELECT round(sum(consumables_revenue_usd), 0) FROM erp.gold.consumables_pull_through_qtr WHERE basis = 'current'"))
+      one("SELECT round(sum(consumables_revenue_usd), 0) FROM erp.gold.consumables_pull_through_qtr WHERE basis = 'current'"),
+      warn=True)  # same late-customer case: revenue without a segment has no instruments to divide by
 check("run_output_daily", "lanes_equal_silver", one("SELECT sum(size(lanes)) FROM erp.silver.instrument_runs"),
       one("SELECT sum(lanes) FROM erp.gold.run_output_daily"))
 
-as_text = lambda df: df.select([F.coalesce(F.col(c).cast("string"), F.lit("")).alias(c) for c in df.columns])
-truth = as_text(spark.read.option("header", "true").csv(f"{TRUTH}/gold_revenue_by_segment_qtr.csv"))
-gold = as_text(spark.table("erp.gold.revenue_by_segment_qtr")).select(*truth.columns)
-check("revenue_by_segment_qtr", "rows", truth.count(), gold.count())
-check("revenue_by_segment_qtr", "rows_not_in_truth", 0, gold.exceptAll(truth).count())
-check("revenue_by_segment_qtr", "truth_rows_missing", 0, truth.exceptAll(gold).count())
+if DROP == int(dbutils.widgets.get("final_drop")):  # the answer key is the state after the last drop
+    as_text = lambda df: df.select([F.coalesce(F.col(c).cast("string"), F.lit("")).alias(c) for c in df.columns])
+    truth = as_text(spark.read.option("header", "true").csv(f"{TRUTH}/gold_revenue_by_segment_qtr.csv"))
+    gold = as_text(spark.table("erp.gold.revenue_by_segment_qtr")).select(*truth.columns)
+    check("revenue_by_segment_qtr", "rows", truth.count(), gold.count())
+    check("revenue_by_segment_qtr", "rows_not_in_truth", 0, gold.exceptAll(truth).count())
+    check("revenue_by_segment_qtr", "truth_rows_missing", 0, truth.exceptAll(gold).count())
 
 df = spark.createDataFrame(results, "run_id string, checked_at timestamp, drop_no int, layer string, object string, "
                                     "check_name string, source_value string, target_value string, status string")
