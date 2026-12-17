@@ -16,7 +16,7 @@ builds Gold reporting tables, and reconciles every step against the source's con
 | Step | State |
 |---|---|
 | B1. Synthetic data generator with 11 injected problems and an answer key | done |
-| B2. Bronze with Auto Loader | not started |
+| B2. Bronze with Auto Loader, manifest checks per drop | done |
 | B3. Silver: CDC apply, SCD Type 2 | not started |
 | B4. Gold | not started |
 | B5. Controls, Job, CI | not started |
