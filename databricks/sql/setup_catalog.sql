@@ -8,3 +8,4 @@ CREATE SCHEMA IF NOT EXISTS erp.ops COMMENT 'Reconciliation, data quality and fr
 CREATE VOLUME IF NOT EXISTS erp.landing.files COMMENT 'Data files, one folder per object';
 CREATE VOLUME IF NOT EXISTS erp.landing.manifests COMMENT 'Control totals, one folder per drop';
 CREATE VOLUME IF NOT EXISTS erp.landing.checkpoints COMMENT 'Auto Loader schema and checkpoint state';
+CREATE VOLUME IF NOT EXISTS erp.landing.truth COMMENT 'Answer key from the generator';

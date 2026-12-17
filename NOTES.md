@@ -23,3 +23,28 @@ Running decision log: what was decided, what broke, and why.
   - drop 06: ran without intervention; `plant` added to Bronze. From drop 06 every row has a plant except the `D` rows (key only, 10 per drop).
   - drop 08: 1 FAIL, as designed: `equipment file_delivered`. Drop 09's equipment file carries 7 changes dated 2026-01-08 and 7 dated 2026-01-09.
   - Totals: Bronze equals the sum of all manifests for every object, except order items: 20,229 = 19,991 + 238 (the resent copy). `_rescued_data` empty and `_drop` filled for every row.
+
+### 2026-12-16: B3, Silver
+- **What I built:**
+  - `databricks/notebooks/02_silver.py` applies one drop to six objects with a hand-written MERGE: type and clean (dates, trailing minus, `lpad` keys), keep the latest `_seq` per key with `QUALIFY ROW_NUMBER()`, then `MERGE ... WHEN MATCHED AND s._seq > t._seq THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *`.
+  - `databricks/pipelines/customers_scd2.sql` is a Lakeflow Declarative Pipeline (`erp_customers_scd2`, serverless): a streaming table of typed changes with the expectation `valid_key` (`customer_no IS NOT NULL`, drop row), then `AUTO CDC INTO customers_history ... KEYS (customer_no) APPLY AS DELETE WHEN _op = 'D' SEQUENCE BY _seq STORED AS SCD TYPE 2`. Created through the API for now; B5 moves it into the bundle.
+  - `databricks/notebooks/03_silver_vs_truth.py` formats each Silver table like the answer key and compares both directions with `exceptAll` (missing, extra, duplicate, and wrong values all count). Results go to `erp.ops.recon_results` with layer `silver`.
+- **Result:** after drops 00 to 10, all 8 tables match the answer key with zero differences (24 of 24 PASS): 320 current customers, 343 customer versions, 40 materials, 500 instruments, 5,010 orders, 19,431 order items, 68 FX rates, 60,594 run lanes. The expectation dropped 0 rows.
+- **Is the `_seq` guard doing anything?** A "last file wins" version built from the same Bronze rows gets exactly 5 order items wrong, the 5 out-of-order keys the generator injected.
+- **Bug found by the idempotency test:** the first version physically deleted rows on `_op = 'D'`. Rerunning drop 10 changed nothing, but rerunning drops 03 and 05 after later drops inserted 1 item each: an item inserted in that drop and deleted later. Once the row is gone, the MERGE has no `_seq` to compare against, so an old insert looks new.
+- **Fix: tombstones.** The MERGE table is now `<object>_state`; a `D` becomes a tombstone row (key, `_seq`, no values) that blocks any older change. The view `erp.silver.<object>` shows live rows only, so readers still see the row as deleted. After rebuilding: reruns of drops 03, 05 and 10 changed 0 rows in every table; 100 tombstones (10 deletes x 10 drops). Cost: tombstones are kept forever. At scale they would be purged after a retention window longer than any possible late delivery.
+- **Plant (problem 7):** the MERGE reads `plant` only if Bronze has it, otherwise NULL, so the same code runs before and after drop 06.
+- **Deviation from the plan:** USD conversion moves to Gold (B4), where it is used. Silver stays one table per source object, which is also what the answer key checks.
+
+#### Hand-written MERGE vs AUTO CDC
+
+| | Hand-written MERGE (order items etc.) | AUTO CDC (customers) |
+|---|---|---|
+| Out-of-order changes | My `_seq > t._seq` guard | Built in (`SEQUENCE BY`) |
+| Deletes and replay safety | My tombstones; I found the replay bug myself | Built in: it keeps delete state, so late older changes are ignored |
+| SCD Type 2 | Would need close-and-insert logic by hand | One clause: `STORED AS SCD TYPE 2` |
+| Data quality | Separate checks | Expectations on the source table |
+| Control | Full: any condition, any target layout, plain Delta table | Opinionated: streaming tables owned by the pipeline, `__START_AT`/`__END_AT` columns |
+| Runs in | Any Job or notebook | A pipeline (Free Edition allows one) |
+
+When I'd use each: AUTO CDC for standard CDC feeds (keys, a sequence column, deletes), especially when history is needed; it removes the class of bugs I hit. Hand-written MERGE when the apply rule is unusual (partial updates, conditional merges, merging into a table other jobs also write) or when the work can't live in a pipeline.
