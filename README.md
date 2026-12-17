@@ -18,7 +18,7 @@ builds Gold reporting tables, and reconciles every step against the source's con
 | B1. Synthetic data generator with 11 injected problems and an answer key | done |
 | B2. Bronze with Auto Loader, manifest checks per drop | done |
 | B3. Silver: MERGE CDC apply with tombstones, SCD Type 2 with AUTO CDC; matches the answer key | done |
-| B4. Gold | not started |
+| B4. Gold: USD order lines, revenue and pull-through by segment (as of order vs current), installed base, run output | done |
 | B5. Controls, Job, CI | not started |
 
 ## Generate the data

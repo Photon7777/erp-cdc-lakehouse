@@ -48,3 +48,18 @@ Running decision log: what was decided, what broke, and why.
 | Runs in | Any Job or notebook | A pipeline (Free Edition allows one) |
 
 When I'd use each: AUTO CDC for standard CDC feeds (keys, a sequence column, deletes), especially when history is needed; it removes the class of bugs I hit. Hand-written MERGE when the apply rule is unusual (partial updates, conditional merges, merging into a table other jobs also write) or when the work can't live in a pipeline.
+
+### 2026-12-16: B4, Gold
+- **What I built:** `databricks/notebooks/04_gold.py`:
+  - `order_lines_usd` (19,431 rows): every live order item with its USD value (rate valid on the order date), a `rejected` flag, and the customer's segment as of the order date and today.
+  - `revenue_by_segment_qtr` (27 rows): USD revenue and credit memos by quarter and segment as of the order date; rejected items excluded.
+  - `consumables_pull_through_qtr` (54 rows): consumables revenue per active instrument by quarter and segment, on two bases, `as_of_order` and `current`.
+  - `installed_base_by_model` (575 rows): active instruments by month, model, and segment at month end.
+  - `run_output_daily` (1,480 rows): runs, lanes, total Gb, and average Q30 by day and model family, flattened from the nested lanes with `inline`.
+- **Segment as of a date:** AUTO CDC sequences versions by `_seq`, which carries no date. The pipeline's change table now keeps `_change_ts` (full refresh; Silver still matched the answer key afterwards), and Gold dates each version through `__START_AT` and `__END_AT`. Two rules, documented in the notebook: a customer's first version reaches back to 1900, so history before the first load and the late customer's early orders (problem 9) get the first known segment; and when versions open and close on the same day, the later one wins, which matches the source's order of events.
+- **FX (problem 11):** rates become ranges with `lead(valid_from)`; an order uses the range containing its date; USD uses 1. Zero order lines without a rate.
+- **Answer key for Gold:** the generator now also writes `truth/gold_revenue_by_segment_qtr.csv`, recording each order's segment and rate at the moment it was created and summing with exact decimals. The drop files did not change (checked byte for byte). Gold matches it: 27 of 27 rows, zero differences. This is an independent calculation (Python state at order time vs SQL over Silver), not the same code run twice.
+- **A wrong check, not wrong data:** the first run FAILed "bases disagree on total" in 3 quarters, each by one cent: each segment cell is rounded before the check sums them. The check now allows the rounding (0.02), and a new check confirms the pull-through table keeps all consumables revenue (676,594,175 USD both ways).
+- **What the two bases show:** in 2025-Q4, RESEARCH has 149 instruments and 30.99M USD as of the order date, but 146 and 30.51M on today's segment: the two re-segmented customers' history moves to CLINICAL. In 2026-Q1 the instrument counts agree (quarter end is after the change) but revenue still differs, because their orders from 2026-01-01 to 01-03 were placed as RESEARCH.
+- **Simplification:** decommissioned instruments are left out of every quarter, because the source has no decommission date. At scale I would take the date from the status-change `_change_ts`.
+- **Checks:** 9 of 9 PASS: order lines equal Silver items, no missing rate, no missing segment, both pull-through bases agree within rounding, all consumables revenue kept, lanes equal Silver, revenue rows / extra / missing vs the answer key.

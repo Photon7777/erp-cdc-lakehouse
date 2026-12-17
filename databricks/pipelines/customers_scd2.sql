@@ -13,7 +13,8 @@ AS SELECT
   segment,
   to_date(nullif(created_on, '00000000'), 'yyyyMMdd') AS created_on,
   _op,
-  CAST(_seq AS BIGINT) AS _seq
+  CAST(_seq AS BIGINT) AS _seq,
+  to_timestamp(_change_ts) AS _change_ts  -- lets Gold date each version via __START_AT / __END_AT
 FROM STREAM(erp.bronze.customers);
 
 -- COMMAND ----------
@@ -26,5 +27,5 @@ FROM STREAM(customers_changes)
 KEYS (customer_no)
 APPLY AS DELETE WHEN _op = 'D'
 SEQUENCE BY _seq
-COLUMNS * EXCEPT (_op, _seq)
+COLUMNS * EXCEPT (_op, _seq, _change_ts)
 STORED AS SCD TYPE 2;

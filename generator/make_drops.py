@@ -21,6 +21,7 @@ import random
 import shutil
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 N_DROPS = 10
@@ -93,6 +94,7 @@ class Source:
         self.runs = []
         self.sent = defaultdict(list)  # (drop, object) -> change rows
         self.history, self.open = [], {}  # customer versions, SCD Type 2
+        self.order_meta = {}  # order_no -> customer segment and USD rate when the order was placed
         self.seq = self.drop = self.tick = 0
 
     def start_drop(self, k):
@@ -145,10 +147,10 @@ def generate(seed):
         level[ccy] *= 1 + rng.gauss(0, 0.01)
         rate = f"{level[ccy]:.6f}"
         src.change("fx_rates", "I", {"from_ccy": ccy, "to_ccy": "USD", "valid_from": day, "rate": rate})
-        fx[ccy].append((day, float(rate)))
+        fx[ccy].append((day, rate))
 
     def rate_on(ccy, day):  # USD per one unit of ccy, valid on day
-        return 1.0 if ccy == "USD" else [r for d, r in fx[ccy] if d <= day][-1]
+        return "1" if ccy == "USD" else [r for d, r in fx[ccy] if d <= day][-1]
 
     def new_customer(created, segment=None, country=None):
         counters["customer"] += 1
@@ -175,13 +177,14 @@ def generate(seed):
         ccy = CURRENCY[cust["country"]]
         src.change("sales_order_header", "I", {"order_no": order_no, "customer_no": cust["customer_no"],
                                                "order_date": day, "currency": ccy, "order_type": otype})
+        src.order_meta[order_no] = {"segment": cust["segment"], "rate": rate_on(ccy, day)}
         families = sorted(set(owned[cust["customer_no"]])) or ["H", "M"]
         for i in range(rng.randint(1, 2) if otype == "CR" else rng.randint(1, 7)):
             fam = rng.choice(families)
             kind = rng.choices(["CONSUMABLE", "SERVICE", "INSTRUMENT"], [85, 12, 0 if otype == "CR" else 3])[0]
             mat = rng.choice([m for m in materials.values() if m["model_family"] == fam and m["product_type"] == kind])
             qty = rng.randint(1, 20 if kind == "CONSUMABLE" else 2)
-            unit = round(mat["list_price"] * rng.uniform(0.8, 1.0) / rate_on(ccy, day)) * (-1 if otype == "CR" else 1)
+            unit = round(mat["list_price"] * rng.uniform(0.8, 1.0) / float(rate_on(ccy, day))) * (-1 if otype == "CR" else 1)
             item = {"order_no": order_no, "item_no": f"{(i + 1) * 10:06d}", "material_no": mat["material_no"],
                     "qty": qty, "net_value": qty * unit, "rejection_reason": None}
             unit_price[(order_no, item["item_no"])] = unit
@@ -382,6 +385,22 @@ def write(src, inj, out):
               [[r["run_id"], r["equipment_no"], r["run_start"], r["flowcell_type"], ln["lane"], ln["gb_output"], ln["pct_q30"]]
                for r in src.runs for ln in r["lanes"]])
     (truth / "injected.json").write_text(json.dumps(inj, indent=2) + "\n")
+
+    # Gold answer key: USD revenue by quarter and the customer's segment when the order was placed; rejected items excluded
+    rev = defaultdict(lambda: [Decimal(0), Decimal(0), 0])
+    for (order_no, _), item in src.tables["sales_order_items"].items():
+        if item["rejection_reason"]:
+            continue
+        head, meta = src.tables["sales_order_header"][(order_no,)], src.order_meta[order_no]
+        usd = Decimal(item["net_value"]) / 100 * Decimal(meta["rate"])
+        d = head["order_date"]
+        cell = rev[(f"{d.year}-Q{(d.month - 1) // 3 + 1}", meta["segment"])]
+        cell[0] += usd
+        cell[1] += usd if head["order_type"] == "CR" else 0
+        cell[2] += 1
+    cents = Decimal("0.01")
+    write_csv(truth / "gold_revenue_by_segment_qtr.csv", ["quarter", "segment", "revenue_usd", "credit_memos_usd", "order_lines"],
+              [[q, seg, a.quantize(cents, ROUND_HALF_UP), b.quantize(cents, ROUND_HALF_UP), n] for (q, seg), (a, b, n) in sorted(rev.items())])
 
 
 def main(seed=42, out=Path(__file__).resolve().parent.parent):

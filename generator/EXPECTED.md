@@ -35,3 +35,4 @@ names for a given seed are in `truth/injected.json`. `truth/*_final.csv` is the 
 | `customers_final.csv`, `materials_final.csv`, `equipment_final.csv`, `sales_order_header_final.csv`, `sales_order_items_final.csv`, `fx_rates_final.csv` | one row per key, cleaned values (ISO dates, signed decimals, padded keys) |
 | `customers_history.csv` | one row per customer version; `start_seq` and `end_seq` are the `_seq` values that opened and closed it (empty `end_seq` = current) |
 | `instrument_run_lanes_final.csv` | one row per run and lane |
+| `gold_revenue_by_segment_qtr.csv` | USD revenue by quarter and the customer's segment when the order was placed (rate valid on the order date, rejected items excluded): the Gold answer key, computed in Python with exact decimals |
